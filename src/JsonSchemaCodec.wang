@@ -1,0 +1,217 @@
+// Checked JSON Schema subset over the single exact WangJson DOM/parser.
+import WangJson;
+
+pub class PointerResult { Ok:bool; Type:string; Text:string; Error:string; }
+pub class Validation { Ok:bool; Error:string; }
+
+fn BadPointer(code:string)->PointerResult {
+    return new PointerResult {Ok:false,Type:"",Text:"",Error:code};
+}
+fn TypeName(v:WangJson.JValue)->string {
+    const k=WangJson.KindOf(v);
+    if(k=="number"){return "int";}
+    return k;
+}
+pub fn ResolvePointer(jsonText:string,pointer:string)->PointerResult {
+    if(pointer.Len()>2048){return BadPointer("pointer_limit");}
+    if(pointer!=""&&!pointer.StartsWith("/")){return BadPointer("pointer_must_start_with_slash");}
+    if(pointer!=""&&pointer.Split("/").Len()>65){return BadPointer("pointer_limit");}
+    const doc=WangJson.Parse(jsonText);
+    if(!doc.Ok){return BadPointer("invalid_json");}
+    // Stock pointer has exact decoded ~0/~1 and canonical array-index rules,
+    // and separate existence so JSON null is not conflated with missing.
+    if(!WangJson.HasPointer(doc.Root,pointer)){return BadPointer("missing_pointer");}
+    const value=WangJson.Pointer(doc.Root,pointer);
+    const written=WangJson.StringifyLimited(value,1048576,64,65536,4096);
+    if(!written.Ok){return BadPointer("output_limit");}
+    return new PointerResult {Ok:true,Type:TypeName(value),Text:written.Text,Error:""};
+}
+
+class Budget {
+    Left:int32;
+    Exhausted:bool;
+    fn Step()->bool {
+        if(self.Left<=0){self.Exhausted=true;return false;}
+        self.Left-=1;return true;
+    }
+}
+fn Escape(key:string)->string{return key.Replace("~","~0").Replace("/","~1");}
+fn IsType(t:string)->bool {
+    return t=="integer"||t=="number"||t=="boolean"||t=="string"||t=="object"||t=="array"||t=="null";
+}
+fn TypeMatches(t:string,v:WangJson.JValue)->bool {
+    const k=WangJson.KindOf(v);
+    if(t=="integer"||t=="number"){return k=="number";}
+    if(t=="boolean"){return k=="bool";}
+    return t==k;
+}
+
+// Structural equality: object member order immaterial, arrays ordered, no
+// lossy re-stringification. Inputs are already strict bounded JSON trees.
+fn Equal(a:WangJson.JValue,b:WangJson.JValue,budget:Budget,depth:int32)->bool {
+    if(!budget.Step()||depth>64){return false;}
+    const kind=WangJson.KindOf(a);
+    if(kind!=WangJson.KindOf(b)){return false;}
+    if(kind=="null"){return true;}
+    if(kind=="bool"){return WangJson.AsBool(a)==WangJson.AsBool(b);}
+    if(kind=="number"){return WangJson.AsInt(a)==WangJson.AsInt(b);}
+    if(kind=="string"){return WangJson.AsString(a)==WangJson.AsString(b);}
+    if(WangJson.Len(a)!=WangJson.Len(b)){return false;}
+    var i:int32=0;
+    if(kind=="array"){
+        while(i<WangJson.Len(a)){
+            if(!Equal(WangJson.At(a,i),WangJson.At(b,i),budget,depth+1)){return false;}
+            i+=1;
+        }
+        return true;
+    }
+    if(kind=="object"){
+        const keys=WangJson.Keys(a);
+        while(i<keys.Len()){
+            const key=keys[i];
+            if(!WangJson.HasKey(b,key)||!Equal(WangJson.Get(a,key),WangJson.Get(b,key),budget,depth+1)){return false;}
+            i+=1;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn CheckSchema(schema:WangJson.JValue,path:string,budget:Budget,depth:int32)->string {
+    if(!budget.Step()||depth>32){return "$:schema_budget";}
+    if(WangJson.KindOf(schema)!="object"){return path+":schema_object_required";}
+    const keys=WangJson.Keys(schema);
+    var i:int32=0;
+    while(i<keys.Len()){
+        if(!budget.Step()){return "$:schema_budget";}
+        const key=keys[i];
+        const member=WangJson.Get(schema,key);
+        const kind=WangJson.KindOf(member);
+        const at=path+"/"+Escape(key);
+        if(key=="type"){
+            if(kind!="string"||!IsType(WangJson.AsString(member))){return at+":invalid_type";}
+        }else if(key=="minimum"||key=="maximum"){
+            if(kind!="number"){return at+":invalid_number";}
+        }else if(key=="minLength"||key=="maxLength"){
+            if(kind!="number"||WangJson.AsInt(member)<0){return at+":invalid_length";}
+        }else if(key=="required"){
+            if(kind!="array"){return at+":invalid_required";}
+            const seen:Map<string,bool> = Map.New();
+            var j:int32=0;
+            while(j<WangJson.Len(member)){
+                if(!budget.Step()){return "$:schema_budget";}
+                const item=WangJson.At(member,j);
+                if(WangJson.KindOf(item)!="string"){return at+":invalid_required";}
+                const name=WangJson.AsString(item);
+                if(seen.Has(name)){return at+":duplicate_required";}
+                seen.Set(name,true);j+=1;
+            }
+        }else if(key=="properties"){
+            if(kind!="object"){return at+":invalid_properties";}
+            const names=WangJson.Keys(member);
+            var j:int32=0;
+            while(j<names.Len()){
+                const name=names[j];
+                const err=CheckSchema(WangJson.Get(member,name),at+"/"+Escape(name),budget,depth+1);
+                if(err!=""){return err;}j+=1;
+            }
+        }else if(key=="items"){
+            const err=CheckSchema(member,at,budget,depth+1);
+            if(err!=""){return err;}
+        }else if(key=="enum"){
+            if(kind!="array"||WangJson.Len(member)<1||WangJson.Len(member)>256){return at+":invalid_enum";}
+            var j:int32=0;
+            while(j<WangJson.Len(member)){
+                var k:int32=0;
+                while(k<j){
+                    if(Equal(WangJson.At(member,j),WangJson.At(member,k),budget,0)){return at+":duplicate_enum";}
+                    if(budget.Exhausted){return "$:schema_budget";}
+                    k+=1;
+                }
+                j+=1;
+            }
+        }else{return at+":unsupported_keyword";}
+        i+=1;
+    }
+    if(WangJson.HasKey(schema,"minimum")&&WangJson.HasKey(schema,"maximum")&&
+        WangJson.AsInt(WangJson.Get(schema,"minimum"))>WangJson.AsInt(WangJson.Get(schema,"maximum"))){
+        return path+":inverted_number_bounds";
+    }
+    if(WangJson.HasKey(schema,"minLength")&&WangJson.HasKey(schema,"maxLength")&&
+        WangJson.AsInt(WangJson.Get(schema,"minLength"))>WangJson.AsInt(WangJson.Get(schema,"maxLength"))){
+        return path+":inverted_length_bounds";
+    }
+    return "";
+}
+
+fn Check(schema:WangJson.JValue,value:WangJson.JValue,path:string,budget:Budget,depth:int32)->string {
+    if(!budget.Step()||depth>32){return "$:validation_budget";}
+    if(WangJson.HasKey(schema,"type")&&!TypeMatches(WangJson.AsString(WangJson.Get(schema,"type")),value)){return path+":type";}
+    if(WangJson.HasKey(schema,"enum")){
+        const en=WangJson.Get(schema,"enum");
+        var found:bool=false;var i:int32=0;
+        while(i<WangJson.Len(en)){
+            if(Equal(WangJson.At(en,i),value,budget,0)){found=true;break;}
+            if(budget.Exhausted){return "$:validation_budget";}
+            i+=1;
+        }
+        if(!found){return path+":enum";}
+    }
+    const vt=WangJson.KindOf(value);
+    if(vt=="number"){
+        if(WangJson.HasKey(schema,"minimum")&&WangJson.AsInt(value)<WangJson.AsInt(WangJson.Get(schema,"minimum"))){return path+":minimum";}
+        if(WangJson.HasKey(schema,"maximum")&&WangJson.AsInt(value)>WangJson.AsInt(WangJson.Get(schema,"maximum"))){return path+":maximum";}
+    }
+    if(vt=="string"){
+        const n=WangJson.AsString(value).Len();
+        if(WangJson.HasKey(schema,"minLength")&&n<WangJson.AsInt(WangJson.Get(schema,"minLength"))){return path+":minLength";}
+        if(WangJson.HasKey(schema,"maxLength")&&n>WangJson.AsInt(WangJson.Get(schema,"maxLength"))){return path+":maxLength";}
+    }
+    if(vt=="object"){
+        if(WangJson.HasKey(schema,"required")){
+            const req=WangJson.Get(schema,"required");
+            var i:int32=0;
+            while(i<WangJson.Len(req)){
+                if(!budget.Step()){return "$:validation_budget";}
+                const k=WangJson.AsString(WangJson.At(req,i));
+                if(!WangJson.HasKey(value,k)){return path+":required:"+Escape(k);}
+                i+=1;
+            }
+        }
+        if(WangJson.HasKey(schema,"properties")){
+            const props=WangJson.Get(schema,"properties");
+            const keys=WangJson.Keys(props);
+            var j:int32=0;
+            while(j<keys.Len()){
+                if(!budget.Step()){return "$:validation_budget";}
+                const k=keys[j];
+                if(WangJson.HasKey(value,k)){
+                    const err=Check(WangJson.Get(props,k),WangJson.Get(value,k),path+"/"+Escape(k),budget,depth+1);
+                    if(err!=""){return err;}
+                }
+                j+=1;
+            }
+        }
+    }
+    if(vt=="array"&&WangJson.HasKey(schema,"items")){
+        const itemSchema=WangJson.Get(schema,"items");
+        var i:int32=0;
+        while(i<WangJson.Len(value)){
+            const err=Check(itemSchema,WangJson.At(value,i),path+"["+ToString(i)+"]",budget,depth+1);
+            if(err!=""){return err;}i+=1;
+        }
+    }
+    return "";
+}
+
+pub fn Validate(schemaText:string,dataText:string)->Validation {
+    const sd=WangJson.ParseLimited(schemaText,65536,32,8192,1024);
+    if(!sd.Ok){return new Validation {Ok:false,Error:"$:schema_json"};}
+    const budget=new Budget {Left:65536,Exhausted:false};
+    const shape=CheckSchema(sd.Root,"$",budget,0);
+    if(shape!=""){return new Validation {Ok:false,Error:shape};}
+    const dd=WangJson.ParseLimited(dataText,1048576,64,65536,4096);
+    if(!dd.Ok){return new Validation {Ok:false,Error:"$:data_json"};}
+    const err=Check(sd.Root,dd.Root,"$",budget,0);
+    return new Validation {Ok:err=="",Error:err};
+}

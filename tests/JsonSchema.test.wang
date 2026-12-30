@@ -1,24 +1,58 @@
-import "../src/lib.wang" as js;
+import "../src/JsonSchemaCodec.wang" as JsonSchemaCodec;
 
 @Test
 fn resolves_json_pointer(){
-    let doc = r#"{"a":{"b":[10,20]},"x/y":1}"#;
-    let r = js.ResolvePointer(doc, "/a/b/1");
+    const doc = r#"{"a":{"b":[10,20]},"x/y":1}"#;
+    const r = JsonSchemaCodec.ResolvePointer(doc, "/a/b/1");
     Assert(r.Ok);
     AssertEq(r.Type, "int");
     AssertEq(r.Text, "20");
-    let r2 = js.ResolvePointer(doc, "/x~1y");
+    const r2 = JsonSchemaCodec.ResolvePointer(doc, "/x~1y");
     Assert(r2.Ok);
     AssertEq(r2.Text, "1");
-    Assert(!js.ResolvePointer(doc, "/missing").Ok);
+    Assert(!JsonSchemaCodec.ResolvePointer(doc, "/missing").Ok);
 }
 
 @Test
 fn validates_schema_subset(){
-    let schema = r#"{"type":"object","required":["name","score"],"properties":{"name":{"type":"string","minLength":2},"score":{"type":"integer","minimum":0,"maximum":100},"tags":{"type":"array","items":{"type":"string"}},"mode":{"enum":["a","b"]}}}"#;
-    Assert(js.Validate(schema, r#"{"name":"Neko","score":95,"tags":["x"],"mode":"a"}"#).Ok);
-    AssertEq(js.Validate(schema, r#"{"name":"N","score":95}"#).Error, "$/name:minLength");
-    AssertEq(js.Validate(schema, r#"{"name":"Neko"}"#).Error, "$:required:score");
-    AssertEq(js.Validate(schema, r#"{"name":"Neko","score":101}"#).Error, "$/score:maximum");
-    AssertEq(js.Validate(schema, r#"{"name":"Neko","score":1,"mode":"c"}"#).Error, "$/mode:enum");
+    const schema = r#"{"type":"object","required":["name","score"],"properties":{"name":{"type":"string","minLength":2},"score":{"type":"integer","minimum":0,"maximum":100},"tags":{"type":"array","items":{"type":"string"}},"mode":{"enum":["a","b"]}}}"#;
+    Assert(JsonSchemaCodec.Validate(schema, r#"{"name":"Neko","score":95,"tags":["x"],"mode":"a"}"#).Ok);
+    AssertEq(JsonSchemaCodec.Validate(schema, r#"{"name":"N","score":95}"#).Error, "$/name:minLength");
+    AssertEq(JsonSchemaCodec.Validate(schema, r#"{"name":"Neko"}"#).Error, "$:required:score");
+    AssertEq(JsonSchemaCodec.Validate(schema, r#"{"name":"Neko","score":101}"#).Error, "$/score:maximum");
+    AssertEq(JsonSchemaCodec.Validate(schema, r#"{"name":"Neko","score":1,"mode":"c"}"#).Error, "$/mode:enum");
+}
+
+@Test
+fn pointer_exact_indices_escapes_and_null() {
+    const doc=r#"{"ary":[null,1],"":2,"a~b":3,"a/b":4}"#;
+    Assert(JsonSchemaCodec.ResolvePointer(doc,"/ary/0").Ok);
+    AssertEq(JsonSchemaCodec.ResolvePointer(doc,"/ary/0").Text,"null");
+    Assert(!JsonSchemaCodec.ResolvePointer(doc,"/ary/01").Ok);
+    Assert(!JsonSchemaCodec.ResolvePointer(doc,"/ary/x").Ok);
+    Assert(!JsonSchemaCodec.ResolvePointer(doc,"/ary/-").Ok);
+    Assert(!JsonSchemaCodec.ResolvePointer(doc,"/ary/999999999999999999999999").Ok);
+    Assert(!JsonSchemaCodec.ResolvePointer(doc,"/~2").Ok);
+    AssertEq(JsonSchemaCodec.ResolvePointer(doc,"/").Text,"2");
+    AssertEq(JsonSchemaCodec.ResolvePointer(doc,"/a~0b").Text,"3");
+    AssertEq(JsonSchemaCodec.ResolvePointer(doc,"/a~1b").Text,"4");
+}
+@Test
+fn validates_schema_shape_before_data() {
+    Assert(!JsonSchemaCodec.Validate(r#"{"type":1}"#,"0").Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"type":"unknown"}"#,"0").Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"properties":{"missing":{"$ref":"https://invalid.test"}}}"#,r#"{}"#).Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"required":["x","x"]}"#,r#"{}"#).Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"minLength":-1}"#,r#""x""#).Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"minimum":10,"maximum":1}"#,"5").Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"enum":[]}"#,"0").Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"enum":[{"a":1,"b":2},{"b":2,"a":1}]}"#,"0").Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"items":true}"#,"[]").Ok);
+    AssertEq(JsonSchemaCodec.Validate(r#"{"properties":{"a/b":{"type":"integer"}}}"#,r#"{"a/b":"x"}"#).Error,"$/a~1b:type");
+    Assert(!JsonSchemaCodec.Validate(r#"{"type":"object"}"#,r#"{"x":1,"x":2}"#).Ok);
+    Assert(JsonSchemaCodec.Validate(r#"{"type":"boolean"}"#,"false").Ok);
+    Assert(JsonSchemaCodec.Validate(r#"{"type":"string","minLength":2,"maxLength":2}"#,r#""你😀""#).Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"type":"string","maxLength":1}"#,r#""你😀""#).Ok);
+    Assert(JsonSchemaCodec.Validate(r#"{"enum":[{"a":[1,null],"b":2}]}"#,r#"{"b":2,"a":[1,null]}"#).Ok);
+    Assert(!JsonSchemaCodec.Validate(r#"{"enum":[[1,2]]}"#,"[2,1]").Ok);
 }
